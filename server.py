@@ -5,7 +5,7 @@ import yaml
 from typing import Dict, Tuple, Iterable
 from mesa.visualization.modules import CanvasGrid, ChartModule, TextElement
 from mesa.visualization.ModularVisualization import ModularServer
-from env.world import CrisisModel
+from env.world import CrisisModel, CELL_FIRE, CELL_HOSPITAL, CELL_RUBBLE, CELL_DEPOT
 from env.agents import DroneAgent, MedicAgent, TruckAgent, Survivor
 
 MAP_PATH = "configs/map_small.yaml"  # change if needed
@@ -21,33 +21,50 @@ def agent_portrayal(agent):
         return
     p = {"Layer": 1, "Filled": "true"}
 
+    # Agent portrayals
     if isinstance(agent, DroneAgent):
-        p.update({
-            "Shape": "triangle",
-            "Color": "#00bcd4",
-            "scale": 0.8,
-            "heading_x": 0.0, "heading_y": 1.0
-        })
-        p["Layer"] = 2
-
+        p.update({"Shape": "arrowHead", "Color": "#00BCD4", "scale": 0.8, "heading_x": 0, "heading_y": 1})
+        p["Layer"] = 4
     elif isinstance(agent, MedicAgent):
-        color = "#2ecc71" if not getattr(agent, "carrying", False) else "#1e8449"
-        p.update({"Shape": "circle", "Color": color, "r": 0.5})
+        color = "#2ECC71" if not getattr(agent, "carrying", False) else "#1E8449"
+        p.update({"Shape": "circle", "Color": color, "r": 0.7})
         p["Layer"] = 3
-
     elif isinstance(agent, TruckAgent):
-        p.update({"Shape": "rect", "Color": "#3498db", "w": 0.9, "h": 0.9})
-        p["Layer"] = 2
-
+        p.update({"Shape": "rect", "Color": "#3498DB", "w": 0.8, "h": 0.8})
+        p["Layer"] = 3
     elif isinstance(agent, Survivor):
-        p.update({"Shape": "circle", "Color": "#f1c40f", "r": 0.35})
+        p.update({"Shape": "circle", "Color": "#F1C40F", "r": 0.5})
+        p["Layer"] = 2
+    else: # Should not happen
+        p.update({"Shape": "circle", "Color": "#CCCCCC", "r": 0.3})
         p["Layer"] = 1
-
-    else:
-        p.update({"Shape": "circle", "Color": "#aaaaaa", "r": 0.3})
-        p["Layer"] = 1
-
     return p
+
+def background_portrayal(model, x, y):
+    p = {"Layer": 0, "Filled": "true"}
+    cell_type = model.cell_type(x, y)
+    if cell_type == CELL_FIRE:
+        p.update({"Shape": "rect", "Color": "#E74C3C", "w": 1, "h": 1})
+    elif cell_type == CELL_RUBBLE:
+        p.update({"Shape": "rect", "Color": "#7F8C8D", "w": 1, "h": 1})
+    elif cell_type == CELL_HOSPITAL:
+        p.update({"Shape": "rect", "Color": "#ECF0F1", "w": 1, "h": 1})
+    elif cell_type == CELL_DEPOT:
+        p.update({"Shape": "rect", "Color": "#F39C12", "w": 1, "h": 1})
+    else: # Roads and empty spaces
+        p.update({"Shape": "rect", "Color": "#BDC3C7", "w": 1, "h": 1})
+    return p
+
+def combined_portrayal(agent):
+    if agent is None:
+        return
+    
+    # If it's a grid cell, use background portrayal
+    if isinstance(agent, tuple) and len(agent) == 2:
+        return background_portrayal(agent[0], agent[1][0], agent[1][1])
+
+    # Otherwise, use agent portrayal
+    return agent_portrayal(agent)
 
 
 # ---------------- Config helpers ----------------
@@ -101,52 +118,41 @@ def infer_grid_size(cfg: Dict, default: Tuple[int, int] = (20, 20)) -> Tuple[int
 
 class StatsPanel(TextElement):
     def render(self, model) -> str:
-        # survivors still on the map (not picked, not dead)
         on_map = sum(
             1 for a in model.schedule.agents
-            if a.__class__.__name__ == "Survivor"
+            if isinstance(a, Survivor)
             and not getattr(a, "_picked", False)
             and not getattr(a, "_dead", False)
         )
-
-        # survivors currently being carried by medics
-        carrying_now = sum(
-            1 for a in model.schedule.agents
-            if a.__class__.__name__ == "MedicAgent" and getattr(a, "carrying", False)
-        )
-
-        # survivors waiting in hospital queues (not yet admitted)
+        carrying_now = sum(1 for a in model.schedule.agents if isinstance(a, MedicAgent) and getattr(a, "carrying", False))
         queued = sum(len(q) for q in getattr(model, "hospital_queues", {}).values())
 
-        total = getattr(model, "total_survivors", None)
-        if total is None:
-            total = on_map + carrying_now + queued + model.rescued + model.deaths
-
         return (
-            f"Step: {getattr(model, 'time', 0)}  |  "
-            f"Rescued (admitted): {model.rescued}  |  "
-            f"In medic arms: {carrying_now}  |  "
-            f"In hospital queue: {queued}  |  "
-            f"On map: {on_map}  |  "
-            f"Deaths: {model.deaths}  |  "
-            f"Fires extinguished: {model.fires_extinguished}  |  "
-            
+            f"<b>Step: {getattr(model, 'time', 0)}</b><br>"
+            f"Survivors Remaining: {on_map}<br>"
+            f"Survivors Carried: {carrying_now}<br>"
+            f"Survivors in Queues: {queued}<br>"
+            f"Rescued: {model.rescued}<br>"
+            f"Deaths: {model.deaths}<br>"
+            f"Fires Extinguished: {model.fires_extinguished}<br>"
+            f"Rubble Cleared: {model.roads_cleared}<br>"
+            f"Battery Recharges: {model.battery_recharges}<br>"
+            f"Hospital Overflow Events: {model.hospital_overflow_events}"
         )
 
-# f"Total survivors: {total}"
 class LegendPanel(TextElement):
     def render(self, model) -> str:
         return (
-            '<div style="font-family: sans-serif; line-height: 1.4; margin:6px 0;">'
-            '<strong>Legend</strong> — '
-            '<span style="display:inline-block;width:12px;height:12px;background:#3498db;margin:0 6px 0 12px;"></span>'
-            'Fire Truck (blue square) '
-            '<span style="display:inline-block;width:12px;height:12px;background:#2ecc71;border-radius:50%;margin:0 6px 0 12px;"></span>'
-            'Medic / Ambulance (green circle, darker when carrying) '
-            # '<span style="display:inline-block;width:0;height:0;border-left:7px solid transparent;border-right:7px solid transparent;border-bottom:12px solid #00bcd4;display:inline-block;margin:0 6px 0 12px;vertical-align:middle;"></span>'
-            # 'Drone (cyan triangle) '
-            '<span style="display:inline-block;width:12px;height:12px;background:#f1c40f;border-radius:50%;margin:0 6px 0 12px;"></span>'
-            'Survivor (yellow circle)'
+            '<div style="font-family: sans-serif; line-height: 1.5; margin: 6px 0;">'
+            '<strong>Legend:</strong><br>'
+            '• <span style="color:#00BCD4;">Drone (Arrow)</span><br>'
+            '• <span style="color:#2ECC71;">Medic (Circle)</span><br>'
+            '• <span style="color:#3498DB;">Truck (Square)</span><br>'
+            '• <span style="color:#F1C40F;">Survivor (Small Circle)</span><br>'
+            '• <span style="background-color:#ECF0F1; border: 1px solid #95A5A6;">&nbsp;Hospital&nbsp;</span><br>'
+            '• <span style="background-color:#E74C3C;">&nbsp;Fire&nbsp;</span><br>'
+            '• <span style="background-color:#7F8C8D;">&nbsp;Rubble&nbsp;</span><br>'
+            '• <span style="background-color:#F39C12;">&nbsp;Depot&nbsp;</span>'
             '</div>'
         )
 
@@ -157,12 +163,24 @@ def launch(port: int = 8521):
     cfg = load_cfg(MAP_PATH)
     width, height = infer_grid_size(cfg, default=(20, 20))
 
+    # Custom portrayal function to draw background first, then agents
+    def portrayal(agent):
+        if agent is None:
+            return
+        # This is a bit of a hack to get background colors working.
+        # We rely on the fact that agents are processed after the grid cells.
+        x, y = agent.pos
+        p = background_portrayal(agent.model, x, y)
+        p.update(agent_portrayal(agent))
+        return p
+
     grid = CanvasGrid(agent_portrayal, width, height, CANVAS_W, CANVAS_H)
+    
     charts = ChartModule(
         [
-            {"Label": "rescued", "Color": "Black"},
+            {"Label": "rescued", "Color": "Green"},
             {"Label": "deaths", "Color": "Red"},
-            {"Label": "fires_extinguished", "Color": "Blue"},
+            {"Label": "fires_extinguished", "Color": "Orange"},
         ],
         data_collector_name="datacollector",
     )

@@ -1,109 +1,74 @@
 # reasoning/react.py
+from reasoning.llm_client import llm_api
 import json
+import re
 
-def react_plan(context, scratchpad: str = ""):
+def react_plan(context, scratchpad: str = "", log_path: str = None):
     """
     Entry point used by planner.make_plan(...):
       returns ("final", <json string of {"commands": [...]}>)
     """
-    plan_dict = mock_react_with_tools(context)
-    return ("final", json.dumps(plan_dict))
-
-
-# -------------------- Mock ReAct w/ simple tool reasoning --------------------
-
-def mock_react_with_tools(context: dict) -> dict:
-    """
-    A self-contained, model-free ReAct-style planner.
-
-    - Medics:
-        * If carrying and on a hospital tile -> drop_at_hospital
-        * If carrying and not on hospital -> move toward nearest hospital
-        * If not carrying:
-            - if co-located with a survivor -> pickup_survivor
-            - else move toward nearest survivor
-    - Truck:
-        * If on a fire tile -> extinguish
-        * Else move toward nearest fire
-    - Drone: idle (extend as you like)
-
-    NOTE: Uses simple greedy Manhattan step (no obstacles). The environment
-    validates acts (e.g., hospital check) so it's safe if we over-approximate.
-    """
     commands = []
-
     agents = context.get("agents", [])
-    fires = [tuple(p) for p in context.get("fires", [])]
-    survivors = [tuple(s["pos"]) for s in context.get("survivors", [])]
-    hospital_positions = [tuple(h["pos"]) for h in context.get("hospitals", [])]
-    hospital_set = set(hospital_positions)
-    survivor_set = set(survivors)
-    fire_set = set(fires)
+    
+    for agent in agents:
+        agent_context = {
+            "agent": agent,
+            "survivors": context.get("survivors", []),
+            "fires": context.get("fires", []),
+            "hospitals": context.get("hospitals", []),
+            "rubble": context.get("rubble", []),
+            "world": context.get("world", {}),
+        }
+        
+        thought_process = run_react_for_agent(agent_context, scratchpad, log_path)
+        
+        # Extract the action from the thought process
+        action_json = extract_action(thought_process)
+        
+        if action_json:
+            try:
+                action_data = json.loads(action_json)
+                # Add agent_id to the command
+                action_data["agent_id"] = agent["id"]
+                commands.append(action_data)
+            except json.JSONDecodeError:
+                # Handle cases where the LLM output is not valid JSON
+                pass
 
-    for a in agents:
-        aid = a["id"]
-        kind = a.get("kind")
-        pos = tuple(a.get("pos", (0, 0)))
+    return "final", json.dumps({"commands": commands})
 
-        if kind == "truck":
-            # If standing on fire -> extinguish
-            if pos in fire_set:
-                commands.append({"agent_id": aid, "type": "act", "action_name": "extinguish"})
-                continue
-            # Else go to nearest fire
-            tgt = _nearest_from(pos, fires)
-            if tgt:
-                nxt = _greedy_step(pos, tgt)
-                commands.append({"agent_id": aid, "type": "move", "to": list(nxt)})
+def run_react_for_agent(context, scratchpad, log_path):
+    """
+    Runs the ReAct logic for a single agent.
+    """
+    agent_kind = context["agent"]["kind"]
+    prompt = f"""You are a {agent_kind} agent in a disaster response scenario. Your task is to decide your next action.
 
-        elif kind == "medic":
-            carrying = bool(a.get("carrying", False))
-            if carrying:
-                # If on hospital -> drop
-                if pos in hospital_set:
-                    commands.append({"agent_id": aid, "type": "act", "action_name": "drop_at_hospital"})
-                else:
-                    hpos = _nearest_from(pos, hospital_positions)
-                    if hpos:
-                        nxt = _greedy_step(pos, hpos)
-                        commands.append({"agent_id": aid, "type": "move", "to": list(nxt)})
-            else:
-                # If co-located with survivor -> pickup
-                if pos in survivor_set:
-                    commands.append({"agent_id": aid, "type": "act", "action_name": "pickup_survivor"})
-                else:
-                    s_pos = _nearest_from(pos, survivors)
-                    if s_pos:
-                        nxt = _greedy_step(pos, s_pos)
-                        commands.append({"agent_id": aid, "type": "move", "to": list(nxt)})
+Your current context is:
+{context}
 
-        elif kind == "drone":
-            # Idle (or patrol if you want to extend)
-            pass
+{scratchpad}
 
-    return {"commands": commands}
+Thought: You need to decide the best action to take based on your current situation. Observe your surroundings, think about your goal, and then choose an action.
+Your action MUST be a JSON object conforming to the Action JSON Schema.
+For "move", the format is {{"type": "move", "to": [x, y]}}.
+For other actions, the format is {{"type": "act", "action_name": "action_name"}}.
+Available action_names: "pickup_survivor", "drop_at_hospital", "extinguish".
 
+Action:
+"""
+    
+    response = llm_api(prompt, stop=["Observation:"], log_path=log_path)
+    return response
 
-# -------------------- Helpers --------------------
+def extract_action(thought_process):
+    """
+    Extracts the JSON action from the ReAct thought process.
+    """
+    # Use regex to find the JSON block
+    match = re.search(r"Action:\s*(\{.*?\})", thought_process, re.DOTALL)
+    if match:
+        return match.group(1).strip()
+    return None
 
-def _manhattan(a, b) -> int:
-    return abs(a[0] - b[0]) + abs(a[1] - b[1])
-
-def _nearest_from(pos, points):
-    if not points:
-        return None
-    return min(points, key=lambda p: _manhattan(pos, p))
-
-def _greedy_step(src, dst):
-    """Take one Manhattan step from src -> dst (prefers x, then y)."""
-    sx, sy = src
-    dx, dy = dst
-    if sx < dx: 
-        return (sx + 1, sy)
-    if sx > dx: 
-        return (sx - 1, sy)
-    if sy < dy: 
-        return (sx, sy + 1)
-    if sy > dy: 
-        return (sx, sy - 1)
-    return src

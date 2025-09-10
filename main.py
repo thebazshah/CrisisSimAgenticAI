@@ -7,7 +7,7 @@ def load_config(path):
     with open(path, "r") as f:
         return yaml.safe_load(f) or {}
 
-def run_episode(map_path, seed=42, ticks=200, provider="mock", strategy="react_reflexion", log_path=None, render=False):
+def run_episode(map_path, seed=42, ticks=200, provider="mock", strategy="react_reflexion", log_path_base="logs", render=False):
     os.environ["LLM_PROVIDER"] = provider
     cfg = load_config(map_path)
     W = cfg.get("width", 20)
@@ -15,44 +15,25 @@ def run_episode(map_path, seed=42, ticks=200, provider="mock", strategy="react_r
 
     model = CrisisModel(W, H, rng_seed=seed, config=cfg, render=render)
 
-    if log_path is None:
-        log_path = f"logs/seed_{seed}_{Path(map_path).stem}_{provider}_{strategy}.txt"
-    os.makedirs(Path(log_path).parent, exist_ok=True)
-    logf = open(log_path, "w", buffering=1, encoding="utf-8")
-
+    run_id = f"seed_{seed}_{Path(map_path).stem}_{provider}_{strategy}"
+    
     transcript = []
     for t in range(ticks):
         state = model.summarize_state()
-        plan = make_plan(state, strategy=strategy, scratchpad="\\n".join(transcript[-10:]))
+        
+        log_path = f"{log_path_base}/strategy={strategy}/run={run_id}/tick={t}.jsonl"
+        
+        plan = make_plan(state, strategy=strategy, scratchpad="\n".join(transcript[-10:]), log_path=log_path)
         cmds = plan.get("commands", [])
         model.set_plan(cmds)
 
-        logf.write(f"=== t={t} ===\\n")
-        logf.write(json.dumps({"context": state, "plan": plan})[:2000] + "\\n")
         transcript.append(f"t={t}: plan={plan}")
 
         model.step()
+        if not model.running:
+            break
 
-    logf.close()
-
-    hist = model.datacollector.get_model_vars_dataframe()
-    rescued = int(hist["rescued"].max() if len(hist) else 0)
-    deaths = int(hist["deaths"].max() if len(hist) else 0)
-    fires_ext = int(hist["fires_extinguished"].max() if len(hist) else 0)
-    roads_cleared = int(hist["roads_cleared"].max() if len(hist) else 0)
-
-    metrics = {
-        "rescued": model.rescued,
-        "deaths": model.deaths,
-        "avg_rescue_time": model.avg_rescue_time,
-        "fires_extinguished": model.fires_extinguished,
-        "roads_cleared": model.roads_cleared,
-        "energy_used": model.energy_used,
-        "tool_calls": model.tool_calls,
-        "invalid_json": model.invalid_json,
-        "replans": model.replans,
-        "hospital_overflow_events": model.hospital_overflow_events,
-    }
+    metrics = model.datacollector.get_model_vars_dataframe().iloc[-1].to_dict()
     return metrics
 # --- context discovery helper -----------------------------------------------
 def build_state(model):
