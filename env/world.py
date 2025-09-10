@@ -1,13 +1,10 @@
-\
-from mesa import Model
+from mesa import Model, Agent
 from mesa.space import MultiGrid
 from mesa.time import SimultaneousActivation
 from mesa.datacollection import DataCollector
 import random
 from collections import deque
-from .agents import DroneAgent, MedicAgent, TruckAgent, Survivor
-from env.agents import Survivor, MedicAgent
-
+from .agents import DroneAgent, MedicAgent, FireTruckAgent, Survivor, DepotAgent, RubbleTruckAgent
 from .dynamics import spread_fires, trigger_aftershocks
 
 CELL_ROAD = "road"
@@ -38,7 +35,8 @@ class CrisisModel(Model):
         # Params
         self.p_fire_spread = 0.15
         self.p_aftershock = 0.05 # Increased probability
-        self.hospital_capacity = config.get("hospital_capacity", 10)
+        cfg = config or {}
+        self.hospital_capacity = cfg.get("hospital_capacity", 10)
         self.hospital_service_rate = 2  # patients per tick per hospital
         self.hospital_queues = {}  # {(x,y): deque([survivor_ids...])}
         # Timing / rescue-time tracking
@@ -57,14 +55,28 @@ class CrisisModel(Model):
         self.replans = 0
         self.hospital_overflow_events = 0
         self.battery_recharges = 0
+        # Fire reservation map: {(x,y): truck_agent_id}
+        self.fire_reservations = {}
+        # Rubble reservation map: {(x,y): rubble_truck_agent_id}
+        self.rubble_reservations = {}
 
         # Map
         self.cell_types = [[CELL_EMPTY for _ in range(width)] for _ in range(height)]
-        self._init_from_config(config or {})
+        self._init_from_config(cfg)
 
-        # Agents
+        # Create terrain agents for visualization
+        for x in range(self.width):
+            for y in range(self.height):
+                terrain_agent = Terrain(f"terrain_{x}_{y}", self, (x, y))
+                self.grid.place_agent(terrain_agent, (x, y))
+                self.schedule.add(terrain_agent)
+
+        # Spawn static depot agents (render above terrain)
+        self._spawn_depot_agents()
+
+        # Mobile agents
         self._spawn_initial_agents()
-        self._place_survivors(config.get("survivors", 10))
+        self._place_survivors(cfg.get("survivors", 10))
         # Cache how many survivors were spawned at start (fallback to None if types differ)
         try:
             self.total_survivors = sum(1 for a in self.schedule.agents if isinstance(a, Survivor))
@@ -99,9 +111,27 @@ class CrisisModel(Model):
             if 0 <= x < W and 0 <= y < H:
                 self.cell_types[y][x] = val
 
-        depot = cfg.get("depot", [1,1])
-        set_cell(depot[0], depot[1], CELL_DEPOT)
-        self.depot = tuple(depot)
+        # --- Depots (support legacy single + required 4 corners) ---
+        depots = []
+        legacy = cfg.get("depot")
+        if isinstance(legacy, (list, tuple)) and len(legacy) == 2:
+            depots.append(tuple(legacy))
+        # explicit list support
+        for d in cfg.get("depots", []) or []:
+            if isinstance(d, (list, tuple)) and len(d) == 2 and all(isinstance(v, int) for v in d):
+                depots.append(tuple(d))
+        corners = [(0,0), (W-1,0), (0,H-1), (W-1,H-1)]
+        for c in corners:
+            if 0 <= c[0] < W and 0 <= c[1] < H:
+                depots.append(c)
+        seen = set(); uniq = []
+        for d in depots:
+            if d not in seen:
+                seen.add(d); uniq.append(d)
+        for d in uniq:
+            set_cell(d[0], d[1], CELL_DEPOT)
+        self.depots = uniq
+        self.depot = uniq[0] if uniq else (0,0)  # legacy single attribute
 
         for h in cfg.get("hospitals", []):
             set_cell(h[0], h[1], CELL_HOSPITAL)
@@ -118,15 +148,42 @@ class CrisisModel(Model):
                 set_cell(b[0], b[1], CELL_BUILDING)
 
     def _spawn_initial_agents(self):
-        # 1 drone, 2 medics, 1 truck to start (tweak as desired)
+        # 1 drone, 5 medics, 10 fire trucks, 5 rubble trucks
         d = DroneAgent(self.next_id(), self, battery_max=80)
-        m1 = MedicAgent(self.next_id(), self)
-        m2 = MedicAgent(self.next_id(), self)
-        t = TruckAgent(self.next_id(), self, battery_max=200, water_max=30, tools_max=10)
+        medics = [MedicAgent(self.next_id(), self, battery_max=110) for _ in range(5)]
+        fire_trucks = [
+            FireTruckAgent(self.next_id(), self, battery_max=200, water_max=30, tools_max=10)
+            for _ in range(10)
+        ]
+        rubble_trucks = [
+            RubbleTruckAgent(self.next_id(), self, battery_max=200, tools_max=40)
+            for _ in range(5)
+        ]
 
-        for a in (d, m1, m2, t):
-            self.schedule.add(a)
-            self.grid.place_agent(a, self.depot)
+        all_agents = [d] + medics + fire_trucks + rubble_trucks
+        # Add to schedule
+        self.schedule.add(d)
+        for m in medics: self.schedule.add(m)
+        for ft in fire_trucks: self.schedule.add(ft)
+        for rt in rubble_trucks: self.schedule.add(rt)
+
+        # Distribute trucks (fire + rubble) across depots cyclically; others at primary depot
+        depots = getattr(self, "depots", [])
+        truck_classes = (FireTruckAgent, RubbleTruckAgent)
+        truck_index = 0
+        for agent in all_agents:
+            if isinstance(agent, truck_classes) and depots:
+                pos = depots[truck_index % len(depots)]
+                truck_index += 1
+            else:
+                pos = self.depot
+            self.grid.place_agent(agent, pos)
+
+    def _spawn_depot_agents(self):
+        for dpos in getattr(self, "depots", []):
+            da = DepotAgent(f"depot_{dpos[0]}_{dpos[1]}", self, dpos)
+            self.schedule.add(da)
+            self.grid.place_agent(da, dpos)
 
     def _place_survivors(self, n):
         placed = 0
@@ -146,22 +203,20 @@ class CrisisModel(Model):
     def set_plan(self, commands):
         """Accept list of per-agent command dicts generated by planner."""
         self.pending_commands = commands or []
+
     def step(self):
         """Apply pending plan, update dynamics, and collect metrics."""
-        # --- Apply planner commands to agents for this tick ---
-
-        # --- AUTO-PLAN in GUI mode ---
+        # --- AUTO-PLAN in GUI mode (demo) ---
         if getattr(self, "render", False):
             try:
                 from reasoning.react import mock_react_with_tools
             except Exception:
                 mock_react_with_tools = None
-
             if mock_react_with_tools is not None:
-                # export a context dict like the one used in headless runs
                 ctx = self.export_state() if hasattr(self, "export_state") else {
                     "grid": {"w": self.width, "h": self.height},
                     "depot": list(self.depot),
+                    "depots": [list(d) for d in getattr(self, "depots", [])],
                     "agents": [
                         {
                             "id": str(a.unique_id),
@@ -177,11 +232,11 @@ class CrisisModel(Model):
                     "hospitals": [{"pos": list(k)} for k in self.hospital_queues.keys()],
                     "fires": [
                         [x, y] for y in range(self.height) for x in range(self.width)
-                        if self.cell_type(x, y) == "fire" or self.cell_type(x, y) == CELL_FIRE
+                        if self.cell_type(x, y) == CELL_FIRE
                     ],
                     "rubble": [
                         [x, y] for y in range(self.height) for x in range(self.width)
-                        if self.cell_type(x, y) == "rubble" or self.cell_type(x, y) == CELL_RUBBLE
+                        if self.cell_type(x, y) == CELL_RUBBLE
                     ],
                     "survivors": [
                         {"id": str(a.unique_id), "pos": list(a.pos), "deadline": getattr(a, "deadline", 999)}
@@ -190,35 +245,34 @@ class CrisisModel(Model):
                 }
                 plan = mock_react_with_tools(ctx)
                 self.pending_commands = plan.get("commands", [])
-        # --- end auto-plan block ---
-
-        # existing code that maps self.pending_commands to each agent, then:
-        # self.schedule.step()
-        # spread_fires / trigger_aftershocks / hospital queues / removals / datacollector
 
         self.time += 1
-        cmd_map = {}
-        for cmd in self.pending_commands:
-            aid = cmd.get("agent_id")
-            if aid is not None:
-                cmd_map[aid] = cmd
+        # Map commands by agent id
+        cmd_map = {cmd.get("agent_id"): cmd for cmd in self.pending_commands if cmd.get("agent_id") is not None}
         for agent in self.schedule.agents:
             if hasattr(agent, "set_command"):
                 acmd = cmd_map.get(str(agent.unique_id))
                 agent.set_command(acmd)
 
-        # --- Run one scheduler cycle (SimultaneousActivation: step() then advance()) ---
+        # Run agents
         self.schedule.step()
 
-        # --- World dynamics (fires, aftershocks) ---
+        # World dynamics
         spread_fires(self)
         trigger_aftershocks(self)
+        # Cleanup any fire reservations that no longer correspond to fire cells
+        stale = [pos for pos, aid in list(self.fire_reservations.items()) if self.cell_type(pos[0], pos[1]) != CELL_FIRE]
+        for pos in stale:
+            self.fire_reservations.pop(pos, None)
+        # Cleanup rubble reservations that are no longer rubble
+        stale_r = [pos for pos, aid in list(self.rubble_reservations.items()) if self.cell_type(pos[0], pos[1]) != CELL_RUBBLE]
+        for pos in stale_r:
+            self.rubble_reservations.pop(pos, None)
 
-        # --- Hospital service (queues -> rescued) ---
+        # Hospital queues
         self._process_hospital_queues()
 
-        # === DEFERRED REMOVALS ===
-        # Remove survivors that were picked up (flagged) or died this tick.
+        # Survivor removals
         to_remove = []
         for a in list(self.schedule.agents):
             if isinstance(a, Survivor):
@@ -236,17 +290,12 @@ class CrisisModel(Model):
                 self.schedule.remove(a)
             except Exception:
                 pass
-        # === end deferred removals ===
 
-        # --- Metrics collection ---
+        # Metrics collection
         self.datacollector.collect(self)
-
-        # --- Clear the applied plan for next tick ---
         self.pending_commands = []
-        # --- Stop conditions ---
-        # a) stop if no survivors remain (rescued + deaths = total)
-        total_spawned = getattr(self, "total_survivors", None)
-        # compute total once
+
+        # Compute total survivors once
         if self.total_survivors is None:
             self.total_survivors = (
                 sum(1 for a in self.schedule.agents if a.__class__.__name__ == "Survivor")
@@ -256,36 +305,22 @@ class CrisisModel(Model):
             )
 
     def _process_hospital_queues(self):
-        """
-        Each tick, every hospital serves up to `hospital_service_rate` survivors (FIFO).
-        Records time-to-admission in ticks and updates avg_rescue_time.
-        """
         rate = int(self.hospital_service_rate) if self.hospital_service_rate is not None else 0
         for hpos, q in self.hospital_queues.items():
             served = 0
             while q and served < rate:
-                _sid = q.popleft()  # FIFO deque
+                _sid = q.popleft()
                 self.rescued += 1
-                # record this admission time (ticks since start)
                 self._rescue_times.append(self.time)
-                # update rolling average
                 if self._rescue_times:
-                    self.avg_rescue_time = (
-                        sum(self._rescue_times) / float(len(self._rescue_times))
-                    )
+                    self.avg_rescue_time = sum(self._rescue_times) / float(len(self._rescue_times))
                 served += 1
             if len(q) > self.hospital_capacity:
                 self.hospital_overflow_events += 1
 
     def add_to_hospital_queue(self, pos, survivor_id: str):
-        """
-        Enqueue a survivor at the hospital located at `pos` (x,y).
-        If the exact pos is not a hospital key, fallback to the nearest hospital.
-        Returns True if enqueued, False if hospital is at capacity.
-        """
         key = tuple(pos)
         if key not in self.hospital_queues:
-            # fallback to nearest hospital by Manhattan distance
             if not self.hospital_queues:
                 return False
             px, py = key
@@ -294,7 +329,6 @@ class CrisisModel(Model):
                 key=lambda hp: abs(hp[0] - px) + abs(hp[1] - py)
             )
             key = nearest
-        
         if len(self.hospital_queues[key]) < self.hospital_capacity:
             self.hospital_queues[key].append(str(survivor_id))
             return True
@@ -325,10 +359,10 @@ class CrisisModel(Model):
         for a in self.schedule.agents:
             if isinstance(a, Survivor):
                 survivors.append({"id": str(a.unique_id), "pos": list(a.pos), "deadline": a.life_deadline})
-
         return {
             "grid": {"w": self.width, "h": self.height},
-            "depot": list(self.depot),
+            "depot": list(self.depot),  # legacy single
+            "depots": [list(d) for d in getattr(self, "depots", [])],
             "agents": agents,
             "hospitals": hospitals,
             "fires": fires,
@@ -344,12 +378,49 @@ class CrisisModel(Model):
     def is_blocked(self, x, y):
         return self.cell_type(x,y) in (CELL_FIRE, CELL_RUBBLE, CELL_BUILDING)
 
+    def nearest_depot(self, pos):
+        depots = getattr(self, "depots", None)
+        if not depots:
+            return getattr(self, "depot", (0,0))
+        x, y = pos
+        return min(depots, key=lambda d: abs(d[0]-x)+abs(d[1]-y))
+
+    # ---- Fire reservation helpers ----
+    def reserve_fire(self, pos, truck_id):
+        cur = self.fire_reservations.get(pos)
+        if cur is None or cur == truck_id:
+            self.fire_reservations[pos] = truck_id
+            return True
+        return False
+
+    def release_fire_reservation(self, pos, truck_id):
+        if self.fire_reservations.get(pos) == truck_id:
+            self.fire_reservations.pop(pos, None)
+    # ---- Rubble reservation helpers ----
+    def reserve_rubble(self, pos, truck_id):
+        cur = self.rubble_reservations.get(pos)
+        if cur is None or cur == truck_id:
+            self.rubble_reservations[pos] = truck_id
+            return True
+        return False
+
+    def release_rubble_reservation(self, pos, truck_id):
+        if self.rubble_reservations.get(pos) == truck_id:
+            self.rubble_reservations.pop(pos, None)
+
 import yaml, os
 
 def load_map_config(path: str):
-    """
-    Load a YAML map config and return it as a Python dict.
-    """
+    """Load a YAML map config and return it as a Python dict."""
     with open(path, "r") as f:
         return yaml.safe_load(f)
+
+class Terrain(Agent):
+    """Helper agent to draw background terrain."""
+    def __init__(self, unique_id, model, pos):
+        super().__init__(unique_id, model)
+        self.pos = pos
+
+    def step(self):
+        pass  # Static agent
 

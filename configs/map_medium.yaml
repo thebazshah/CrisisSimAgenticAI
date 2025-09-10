@@ -1,0 +1,44 @@
+depot: [1, 1]
+width: 25
+height: 25
+# Legacy single depot kept for backward compatibility
+depot: [1, 1]
+# Explicit depots list (four corners)
+depots:
+  - [0, 0]
+  - [24, 0]
+  - [0, 24]
+  - [24, 24]
+hospitals:
+  - [23, 2]
+  - [5, 22]
+  - [18, 18]
+buildings:
+  - [7, 7]
+  - [7, 8]
+  - [8, 7]
+  - [8, 8]
+  - [15, 5]
+  - [16, 5]
+  - [5, 15]
+  - [6, 15]
+  - [20, 10]
+  - [10, 20]
+initial_fires:
+  - [3, 10]
+  - [10, 3]
+  - [12, 12]
+  - [21, 21]
+  - [8, 17]
+
+  - [5, 2]
+  - [2, 5]
+  - [9, 14]
+  - [14, 9]
+  - [19, 6]
+  - [6, 19]
+  - [1, 15]
+  - [15, 1]
+  - [22, 12]
+  - [12, 22]
+survivors: 20

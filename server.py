@@ -5,10 +5,10 @@ import yaml
 from typing import Dict, Tuple, Iterable
 from mesa.visualization.modules import CanvasGrid, ChartModule, TextElement
 from mesa.visualization.ModularVisualization import ModularServer
-from env.world import CrisisModel, CELL_FIRE, CELL_HOSPITAL, CELL_RUBBLE, CELL_DEPOT
-from env.agents import DroneAgent, MedicAgent, TruckAgent, Survivor
+from env.world import CrisisModel, CELL_FIRE, CELL_HOSPITAL, CELL_RUBBLE, CELL_DEPOT, Terrain
+from env.agents import DroneAgent, MedicAgent, FireTruckAgent, Survivor, RubbleTruckAgent
 
-MAP_PATH = "configs/map_small.yaml"  # change if needed
+MAP_PATH = "configs/map_medium.yaml"  # change if needed
 SEED = 42
 CANVAS_W = 600
 CANVAS_H = 600
@@ -19,53 +19,45 @@ CANVAS_H = 600
 def agent_portrayal(agent):
     if agent is None:
         return
-    p = {"Layer": 1, "Filled": "true"}
 
-    # Agent portrayals
+    # Terrain agent for background
+    if isinstance(agent, Terrain):
+        p = {"Layer": 0, "Filled": "true", "Shape": "rect", "w": 1, "h": 1}
+        cell_type = agent.model.cell_type(agent.pos[0], agent.pos[1])
+        if cell_type == CELL_FIRE:
+            p["Color"] = "#E74C3C"
+        elif cell_type == CELL_RUBBLE:
+            p["Color"] = "#7F8C8D"
+        elif cell_type == CELL_HOSPITAL:
+            p["Color"] = "#ECF0F1"
+        elif cell_type == CELL_DEPOT:
+            p["Color"] = "#F39C12"
+        else: # Roads and empty spaces
+            p["Color"] = "#BDC3C7"
+        return p
+
+    # Dynamic agents
     if isinstance(agent, DroneAgent):
-        p.update({"Shape": "arrowHead", "Color": "#00BCD4", "scale": 0.8, "heading_x": 0, "heading_y": 1})
-        p["Layer"] = 4
-    elif isinstance(agent, MedicAgent):
-        color = "#2ECC71" if not getattr(agent, "carrying", False) else "#1E8449"
-        p.update({"Shape": "circle", "Color": color, "r": 0.7})
-        p["Layer"] = 3
-    elif isinstance(agent, TruckAgent):
-        p.update({"Shape": "rect", "Color": "#3498DB", "w": 0.8, "h": 0.8})
-        p["Layer"] = 3
-    elif isinstance(agent, Survivor):
-        p.update({"Shape": "circle", "Color": "#F1C40F", "r": 0.5})
-        p["Layer"] = 2
-    else: # Should not happen
-        p.update({"Shape": "circle", "Color": "#CCCCCC", "r": 0.3})
-        p["Layer"] = 1
-    return p
-
-def background_portrayal(model, x, y):
-    p = {"Layer": 0, "Filled": "true"}
-    cell_type = model.cell_type(x, y)
-    if cell_type == CELL_FIRE:
-        p.update({"Shape": "rect", "Color": "#E74C3C", "w": 1, "h": 1})
-    elif cell_type == CELL_RUBBLE:
-        p.update({"Shape": "rect", "Color": "#7F8C8D", "w": 1, "h": 1})
-    elif cell_type == CELL_HOSPITAL:
-        p.update({"Shape": "rect", "Color": "#ECF0F1", "w": 1, "h": 1})
-    elif cell_type == CELL_DEPOT:
-        p.update({"Shape": "rect", "Color": "#F39C12", "w": 1, "h": 1})
-    else: # Roads and empty spaces
-        p.update({"Shape": "rect", "Color": "#BDC3C7", "w": 1, "h": 1})
-    return p
-
-def combined_portrayal(agent):
-    if agent is None:
-        return
+        return {"Layer": 4, "Filled": "true", "Shape": "arrowHead", "Color": "#00BCD4", "scale": 0.8, "heading_x": 0, "heading_y": 1}
     
-    # If it's a grid cell, use background portrayal
-    if isinstance(agent, tuple) and len(agent) == 2:
-        return background_portrayal(agent[0], agent[1][0], agent[1][1])
+    if isinstance(agent, MedicAgent):
+        color = "#2ECC71" if not getattr(agent, "carrying", False) else "#1E8449"
+        return {"Layer": 3, "Filled": "true", "Shape": "circle", "Color": color, "r": 0.7}
 
-    # Otherwise, use agent portrayal
-    return agent_portrayal(agent)
+    if isinstance(agent, FireTruckAgent):
+        return {"Layer": 3, "Filled": "true", "Shape": "rect", "Color": "#3498DB", "w": 0.8, "h": 0.8}
 
+    if isinstance(agent, RubbleTruckAgent):
+        # Assigned if this truck currently holds a rubble reservation
+        assigned = any(aid == agent.unique_id for aid in getattr(agent.model, "rubble_reservations", {}).values())
+        color = "#FFC0CB" if not assigned else "#FF69B4"  # light pink idle, darker pink when assigned
+        return {"Layer": 3, "Filled": "true", "Shape": "rect", "Color": color, "w": 0.8, "h": 0.8}
+
+    if isinstance(agent, Survivor):
+        return {"Layer": 2, "Filled": "true", "Shape": "circle", "Color": "#F1C40F", "r": 0.5}
+    
+    # Fallback for unknown agents
+    return {"Layer": 1, "Filled": "true", "Shape": "circle", "Color": "#FF00FF", "r": 0.2}
 
 # ---------------- Config helpers ----------------
 
@@ -147,7 +139,8 @@ class LegendPanel(TextElement):
             '<strong>Legend:</strong><br>'
             '• <span style="color:#00BCD4;">Drone (Arrow)</span><br>'
             '• <span style="color:#2ECC71;">Medic (Circle)</span><br>'
-            '• <span style="color:#3498DB;">Truck (Square)</span><br>'
+            '• <span style="color:#3498DB;">Fire Truck (Square)</span><br>'
+            '• <span style="color:#FFC0CB;">Rubble Truck (Idle)</span> / <span style="color:#FF69B4;">(Assigned)</span><br>'
             '• <span style="color:#F1C40F;">Survivor (Small Circle)</span><br>'
             '• <span style="background-color:#ECF0F1; border: 1px solid #95A5A6;">&nbsp;Hospital&nbsp;</span><br>'
             '• <span style="background-color:#E74C3C;">&nbsp;Fire&nbsp;</span><br>'
@@ -162,17 +155,6 @@ class LegendPanel(TextElement):
 def launch(port: int = 8521):
     cfg = load_cfg(MAP_PATH)
     width, height = infer_grid_size(cfg, default=(20, 20))
-
-    # Custom portrayal function to draw background first, then agents
-    def portrayal(agent):
-        if agent is None:
-            return
-        # This is a bit of a hack to get background colors working.
-        # We rely on the fact that agents are processed after the grid cells.
-        x, y = agent.pos
-        p = background_portrayal(agent.model, x, y)
-        p.update(agent_portrayal(agent))
-        return p
 
     grid = CanvasGrid(agent_portrayal, width, height, CANVAS_W, CANVAS_H)
     
